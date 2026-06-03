@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>🍱 음식 칼로리 추정</title>
+<style>
+  :root { --bg:#0f1115; --card:#1a1d24; --fg:#e8eaed; --muted:#9aa0a6; --accent:#ff7043; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:'Segoe UI','Malgun Gothic',sans-serif; background:var(--bg); color:var(--fg); }
+  .wrap { max-width:860px; margin:0 auto; padding:24px 16px 64px; }
+  h1 { font-size:1.6rem; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 24px; }
+  .card { background:var(--card); border-radius:14px; padding:20px; margin-bottom:20px; }
+  .drop { border:2px dashed #3a3f4b; border-radius:12px; padding:32px; text-align:center; cursor:pointer; transition:.15s; }
+  .drop:hover, .drop.over { border-color:var(--accent); background:#20242d; }
+  .drop input { display:none; }
+  .row { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-top:14px; }
+  label.ctrl { color:var(--muted); font-size:.9rem; }
+  input[type=range]{ accent-color:var(--accent); }
+  canvas { max-width:100%; height:auto; border-radius:10px; display:block; }
+  table { width:100%; border-collapse:collapse; margin-top:8px; }
+  th,td { text-align:left; padding:8px 10px; border-bottom:1px solid #2a2e37; }
+  th { color:var(--muted); font-weight:600; font-size:.85rem; }
+  .total { font-size:1.25rem; font-weight:700; color:var(--accent); margin:4px 0 12px; }
+  .status { color:var(--muted); font-size:.9rem; min-height:1.2em; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:999px; background:#2a2e37; font-size:.8rem; color:var(--muted); }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🍱 음식 칼로리 추정</h1>
+  <p class="sub">사진을 올리면 브라우저에서 직접 AI가 음식을 인식하고 예상 칼로리를 알려줍니다. <span class="badge">서버 없음 · 사진은 외부로 전송되지 않음</span></p>
+
+  <div class="card">
+    <label class="drop" id="drop">
+      <input type="file" id="file" accept="image/*" />
+      <div style="font-size:2rem">📷</div>
+      <div>클릭하거나 사진을 여기로 끌어다 놓으세요</div>
+    </label>
+    <div class="row">
+      <label class="ctrl">신뢰도 임계값: <span id="confVal">25%</span></label>
+      <input type="range" id="conf" min="5" max="95" value="25" step="5" />
+    </div>
+    <div class="status" id="status">모델 불러오는 중…</div>
+  </div>
+
+  <div class="card hidden" id="resultCard">
+    <canvas id="canvas"></canvas>
+    <div id="totalBox" class="total"></div>
+    <table id="tbl"><thead><tr><th>음식</th><th>신뢰도</th><th>칼로리</th></tr></thead><tbody></tbody></table>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<script>
+const MODEL_URL = "best.onnx";
+const INPUT = 640;
+
+// 모델 클래스 순서 (best.pt names)
+const NAMES = ["밥","비빔밥","햄버거","피자","스파게티","소시지","돈까스","달걀 프라이",
+               "김치찌개","된장찌개","라면","삼겹살","짬뽕","짜장","제육볶음"];
+
+// 음식별 1인분 예상 칼로리 (kcal)
+const CALORIES = {
+  "라면":510,"짬뽕":700,"김치찌개":330,"된장찌개":265,"탕수육":540,"제육볶음":600,
+  "햄버거":590,"피자":700,"스파게티":670,"비빔밥":590,"삼겹살":560,"돈까스":670,
+  "달걀 프라이":90,"소시지":250,"짜장":700,"밥":300
+};
+const COLORS = ["#ff3838","#ff9f38","#ffd638","#99d638","#38d671","#38d6d6",
+                "#3882ff","#8238ff","#d638d6","#ff3882","#38ffa6","#a6ff38",
+                "#ff6b38","#38b6ff","#ff38d6"];
+
+const statusEl = document.getElementById("status");
+const confEl = document.getElementById("conf");
+const confValEl = document.getElementById("confVal");
+const fileEl = document.getElementById("file");
+const dropEl = document.getElementById("drop");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const resultCard = document.getElementById("resultCard");
+
+let session = null;
+let lastImage = null; // 마지막 업로드 이미지(임계값 변경 시 재추론용)
+
+ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+
+(async function init(){
+  try {
+    session = await ort.InferenceSession.create(MODEL_URL, { executionProviders:["wasm"] });
+    statusEl.textContent = "준비 완료! 사진을 올려보세요.";
+  } catch(e){
+    statusEl.textContent = "모델 로드 실패: " + e.message + " (best.onnx 파일이 같은 폴더에 있고, 로컬 서버나 GitHub Pages로 열었는지 확인하세요)";
+  }
+})();
+
+confEl.addEventListener("input", () => {
+  confValEl.textContent = confEl.value + "%";
+  if (lastImage) runInference(lastImage);
+});
+
+fileEl.addEventListener("change", e => { if(e.target.files[0]) loadFile(e.target.files[0]); });
+["dragover","dragenter"].forEach(ev => dropEl.addEventListener(ev, e=>{e.preventDefault();dropEl.classList.add("over");}));
+["dragleave","drop"].forEach(ev => dropEl.addEventListener(ev, e=>{e.preventDefault();dropEl.classList.remove("over");}));
+dropEl.addEventListener("drop", e => { const f=e.dataTransfer.files[0]; if(f) loadFile(f); });
+
+function loadFile(file){
+  const img = new Image();
+  img.onload = () => { lastImage = img; runInference(img); };
+  img.src = URL.createObjectURL(file);
+}
+
+// letterbox 전처리 -> Float32 CHW RGB
+function preprocess(img){
+  const w0 = img.naturalWidth, h0 = img.naturalHeight;
+  const r = Math.min(INPUT/w0, INPUT/h0);
+  const nw = Math.round(w0*r), nh = Math.round(h0*r);
+  const dw = (INPUT-nw)/2, dh = (INPUT-nh)/2;
+
+  const off = document.createElement("canvas");
+  off.width = INPUT; off.height = INPUT;
+  const octx = off.getContext("2d");
+  octx.fillStyle = "rgb(114,114,114)";
+  octx.fillRect(0,0,INPUT,INPUT);
+  octx.drawImage(img, dw, dh, nw, nh);
+
+  const { data } = octx.getImageData(0,0,INPUT,INPUT);
+  const arr = new Float32Array(3*INPUT*INPUT);
+  const plane = INPUT*INPUT;
+  for(let i=0;i<plane;i++){
+    arr[i]            = data[i*4]   /255; // R
+    arr[i+plane]      = data[i*4+1] /255; // G
+    arr[i+2*plane]    = data[i*4+2] /255; // B
+  }
+  return { tensor:new ort.Tensor("float32", arr, [1,3,INPUT,INPUT]), r, dw, dh, w0, h0 };
+}
+
+function iou(a,b){
+  const x1=Math.max(a.x1,b.x1), y1=Math.max(a.y1,b.y1);
+  const x2=Math.min(a.x2,b.x2), y2=Math.min(a.y2,b.y2);
+  const inter=Math.max(0,x2-x1)*Math.max(0,y2-y1);
+  const areaA=(a.x2-a.x1)*(a.y2-a.y1), areaB=(b.x2-b.x1)*(b.y2-b.y1);
+  return inter/(areaA+areaB-inter+1e-6);
+}
+function nms(dets, iouTh=0.45){
+  dets.sort((a,b)=>b.conf-a.conf);
+  const keep=[];
+  for(const d of dets){
+    if(keep.every(k => k.cls!==d.cls || iou(k,d)<iouTh)) keep.push(d);
+  }
+  return keep;
+}
+
+async function runInference(img){
+  if(!session) return;
+  statusEl.textContent = "추론 중…";
+  const { tensor, r, dw, dh } = preprocess(img);
+  const out = await session.run({ [session.inputNames[0]]: tensor });
+  const o = out[session.outputNames[0]];          // [1, 19, 8400]
+  const data = o.data;
+  const nc = NAMES.length;                          // 15
+  const nb = 4 + nc;                                // 19
+  const na = o.dims[2];                             // 8400
+  const confTh = parseInt(confEl.value)/100;
+
+  // 출력은 채널 우선: data[ch*na + i]
+  const dets=[];
+  for(let i=0;i<na;i++){
+    let best=0, bestCls=0;
+    for(let c=0;c<nc;c++){
+      const s = data[(4+c)*na + i];
+      if(s>best){ best=s; bestCls=c; }
+    }
+    if(best < confTh) continue;
+    const cx=data[0*na+i], cy=data[1*na+i], w=data[2*na+i], h=data[3*na+i];
+    // 640 letterbox 좌표 -> 원본 이미지 좌표
+    const x1=(cx-w/2-dw)/r, y1=(cy-h/2-dh)/r;
+    const x2=(cx+w/2-dw)/r, y2=(cy+h/2-dh)/r;
+    dets.push({x1,y1,x2,y2,conf:best,cls:bestCls});
+  }
+  const kept = nms(dets);
+  draw(img, kept);
+  fillTable(kept);
+  statusEl.textContent = kept.length ? `음식 ${kept.length}개 인식됨` : "음식을 인식하지 못했어요. 임계값을 낮춰보세요.";
+}
+
+function draw(img, dets){
+  resultCard.classList.remove("hidden");
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  ctx.drawImage(img,0,0);
+  const lw = Math.max(2, Math.round(Math.min(canvas.width,canvas.height)*0.005));
+  const fs = Math.max(16, Math.round(Math.min(canvas.width,canvas.height)*0.035));
+  ctx.lineWidth = lw;
+  ctx.font = `bold ${fs}px 'Malgun Gothic',sans-serif`;
+  ctx.textBaseline = "top";
+  for(const d of dets){
+    const name = NAMES[d.cls];
+    const kcal = CALORIES[name];
+    const color = COLORS[d.cls % COLORS.length];
+    const label = `${name} ${Math.round(d.conf*100)}%` + (kcal!=null?`  ${kcal}kcal`:"");
+    ctx.strokeStyle = color;
+    ctx.strokeRect(d.x1, d.y1, d.x2-d.x1, d.y2-d.y1);
+    const tw = ctx.measureText(label).width;
+    const ty = Math.max(0, d.y1 - fs - 6);
+    ctx.fillStyle = color;
+    ctx.fillRect(d.x1, ty, tw+10, fs+6);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(label, d.x1+5, ty+3);
+  }
+}
+
+function fillTable(dets){
+  const tbody = document.querySelector("#tbl tbody");
+  tbody.innerHTML = "";
+  let total = 0;
+  for(const d of dets){
+    const name = NAMES[d.cls];
+    const kcal = CALORIES[name];
+    if(kcal!=null) total += kcal;
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${name}</td><td>${Math.round(d.conf*100)}%</td><td>${kcal!=null?kcal+" kcal":"정보 없음"}</td>`;
+    tbody.appendChild(tr);
+  }
+  document.getElementById("totalBox").textContent = dets.length ? `총 예상 칼로리: 약 ${total} kcal` : "";
+}
+</script>
+</body>
+</html>
